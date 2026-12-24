@@ -1,0 +1,141 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>云游一中 · 地台校准</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#203d41;background:#edf2ef;font:14px/1.6 "Microsoft YaHei",sans-serif}header,nav,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{padding:12px 18px;background:#153e40;color:white}strong{font-size:18px;margin-right:auto}button,input,select,textarea{font:inherit;border:1px solid #ccd9d5;border-radius:7px;padding:6px 10px;background:white;color:#24464a;max-width:100%}button{cursor:pointer}button:hover{border-color:#008a80}button.on,#save{background:#05796e;color:white;border-color:transparent}button:disabled{opacity:.45}main{display:grid;grid-template-columns:1fr 310px;height:calc(100vh - 62px)}section{position:relative;min-width:0;overflow:hidden}canvas{width:100%;height:100%;display:block;touch-action:none;cursor:crosshair}aside{background:white;padding:16px;overflow:auto}nav,#read,#legend{position:absolute;left:14px;top:14px;background:white;padding:7px;border-radius:10px;box-shadow:0 3px 15px #1232}#read{top:auto;bottom:14px;padding:8px 12px;font-variant-numeric:tabular-nums;pointer-events:none}#legend{top:auto;left:auto;right:14px;bottom:14px;font-size:12px}i{display:inline-block;width:96px;height:10px;background:linear-gradient(90deg,#3869a0,#508cbb,#66b5bd,#a0d5bc,#d2e5a6,#efda86,#f5b769,#dc7650)}h3{margin:0 0 8px}p,small{color:#567175;font-size:13px}label{display:block;margin:9px 0}input,textarea,select{display:block;width:100%}input[type=checkbox]{display:inline;width:auto}hr{border:0;border-top:1px solid #dde7e4;margin:16px 0}#links{display:flex;flex-wrap:wrap;gap:4px}#links button{padding:3px 7px;font-size:13px}#hint{background:#edf7f4;padding:10px;border-radius:8px}#state{font-size:12px;margin-right:10px}#del{color:#b63826}@media(max-width:900px){#legend{display:none}main{grid-template-columns:1fr 270px}}
+</style>
+<header><strong>云游一中　/　地台校准</strong><span id="state"></span><button id="undo">撤销</button><button id="redo">重做</button><button id="load">导入</button><input hidden style="display:none" id="file" type="file" accept=".json"><button id="save">导出校准 JSON</button></header>
+<main><section><canvas></canvas><nav><button data-m="edit">选择</button><button data-m="pad">画地台</button><button data-m="ramp">画坡道</button><button data-m="point">标高点</button><button data-m="base">建筑地坪</button><button id="fit">全校</button><button id="west">西区</button></nav><div id="read">上北下南　·　单位 米</div><div id="legend">0 m　<i></i>　14 m</div></section>
+<aside><h3>校准记录</h3><select id="list"></select><p id="hint"></p>
+<div class="row"><button id="finish" class="on">完成轮廓</button><button id="back">退一点</button><button id="cancel">取消</button></div>
+<div id="form">
+<label>名称<input id="name"></label><small id="sample"></small>
+<label><span id="caption"></span><input id="y" type="number" step="0.01"></label>
+<div id="slope"><label>终点高度（m）<input id="end" type="number" step=".01"></label><label>坡道宽度（m）<input id="width" type="number" min=".1" step=".1"></label><small id="grade"></small></div>
+<div id="assoc"><h3>同步建筑地坪</h3><p>高亮的建筑将采用目标高度。可点编号增减，悬停查看名称。</p><div id="links"></div></div>
+<label>备注<textarea rows="2" id="note" placeholder="例如：东侧接楼梯，北边保留挡墙"></textarea></label><button id="del">删除此条</button></div>
+<hr><label><input type="checkbox" id="preview" checked> 预览调整后的高度</label><p>滚轮缩放，拖空白处平移，绘制时按住右键平移。选择后拖动白色节点修正边界。Esc 取消绘制。</p><p>高度为模型 Y，单位米。灰色是建筑投影。地台默认关联中心落在轮廓内的建筑，改边界后请复核。重叠区域以列表靠后者为准。导出后将文件发给我。</p></aside></main>
+<script src="terrain-data.js"></script><script>
+const $=id=>document.getElementById(id),cv=document.querySelector('canvas'),g=cv.getContext('2d'),map=document.createElement('canvas'),ctx=map.getContext('2d'),img=new Image(),{info,sha256}=terrainData,key='jy-v1-'+sha256
+const colors=['3869a0','508cbb','66b5bd','a0d5bc','d2e5a6','efda86','f5b769','dc7650'].map(c=>c.match(/../g).map(v=>parseInt(v,16)))
+function color(h){let a=Math.max(0,Math.min(6.999,h/2)),j=Math.floor(a);return colors[j].map((v,k)=>Math.round(v+(a-j)*(colors[j+1][k]-v)))}
+const labels={pad:'地台',ramp:'坡道',point:'标高点',base:'建筑地坪'}
+let raw,items=[],sel=-1,mode='edit',draft=[],past=[],future=[],drag=null,hover,scale,ox,oz,W,H
+const round=n=>Math.round(n*100)/100,dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]),pos=b=>[round(b.x),round(b.z)],screen=([x,z])=>[ox+x*scale,oz+z*scale],world=e=>[round((e.offsetX-ox)/scale),round((e.offsetY-oz)/scale)]
+function sample([x,z]){let k=4*(Math.floor((x+200)*3.5)+1400*Math.floor((z+200)*3.5)),n=raw[k]*256+raw[k+1];return Math.max(Math.abs(x),Math.abs(z))>=200?{}:{h:n?(n-1)/1000:null,b:info[raw[k+2]]}}
+function building(p){return info.slice(1).find(b=>dist(pos(b),p)*scale<13)||sample(p).b}
+function inside(p,pts){let yes=false;pts.forEach(([x,y],i)=>{let [a,b]=pts[(i+1)%pts.length];if((y>p[1])!=(b>p[1])&&p[0]<(a-x)*(p[1]-y)/(b-y)+x)yes=!yes});return yes}
+function target(p){
+ for(let i=items.length-1;i>=0;i--){let r=items[i],[a,b]=r.points
+ if(r.type==='pad'&&inside(p,r.points))return r.y
+ if(r.type==='ramp'){let l=dist(a,b),t=((p[0]-a[0])*(b[0]-a[0])+(p[1]-a[1])*(b[1]-a[1]))/(l*l)
+ if(t>=0&&t<=1&&dist(p,[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1])])<=r.width/2)return round(r.y+t*(r.end-r.y))}
+ }}
+function fit(west=false){scale=Math.min((W-40)/(west?245:400),(H-115)/(west?350:400));ox=W/2+(west?85*scale:0);oz=H/2+8;draw()}
+function resize(){W=cv.clientWidth;H=cv.clientHeight;let d=devicePixelRatio;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0);fit()}
+function tag(p,str,bg){let [x,y]=screen(p);g.fillStyle=bg;g.beginPath();g.roundRect(x-g.measureText(str).width/2-4,y-9,g.measureText(str).width+8,18,4);g.fill();g.fillStyle='white';g.fillText(str,x,y)}
+function path(pts){g.beginPath();pts.forEach(p=>g.lineTo(...screen(p)))}
+function dot(p){g.beginPath();g.arc(...screen(p),5,0,7);g.fillStyle='white';g.fill();g.strokeStyle='#b53122';g.lineWidth=2;g.stroke()}
+function draw(){
+ if(!raw)return
+ g.clearRect(0,0,W,H);g.drawImage(map,ox-200*scale,oz-200*scale,400*scale,400*scale)
+ g.font='bold 12px Arial';g.textAlign='center';g.textBaseline='middle'
+ items.forEach((r,i)=>{let [a,b]=r.points;g.save();path(r.points);g.strokeStyle=i===sel?'#bb2916':'#164444';g.lineWidth=i===sel?3:2
+ if(r.type==='pad'){g.closePath();if($('preview').checked){g.fillStyle='rgba('+color(r.y)+',.85)';g.fill()}g.stroke()}
+ if(r.type==='ramp'){let grad=g.createLinearGradient(...screen(a),...screen(b));grad.addColorStop(0,'rgb('+color(r.y)+')');grad.addColorStop(1,'rgb('+color(r.end)+')');g.lineWidth=r.width*scale+4;g.stroke();g.lineWidth=r.width*scale;g.strokeStyle=$('preview').checked?grad:'#eee';g.stroke();tag(b,r.end+' m','#853420')}
+ g.restore();tag([a[0],a[1]-16/scale],(i+1)+' · '+r.y+' m',i===sel?'#a52f1d':'#153e40');dot(a)})
+ for(let b of info.slice(1)){let r=items.findLast(r=>r.buildings.includes(b.code));tag(pos(b),b.code+(r&&scale>4?' '+r.y:''),r?'#a52f1d':'#263e47')}
+ if(items[sel]&&mode==='edit'&&items[sel].type!=='base')items[sel].points.forEach(dot)
+ if(draft.length){path(hover?[...draft,hover]:draft);g.strokeStyle='#b53122';g.lineWidth=2;g.stroke();draft.forEach(dot)}
+ let m=scale>9?5:scale>3?20:50;g.fillStyle='#174547';g.fillRect(18,H-70,m*scale,3);g.fillText(m+' m',18+m*scale/2,H-80)
+}
+function persist(){try{localStorage.setItem(key,JSON.stringify(items));$('state').textContent=items.length+' 条 · 已本地暂存'}catch{$('state').textContent='暂存不可用，请导出'}}
+function checkpoint(){past.push(JSON.stringify(items));if(past.length>100)past.shift();future=[]}
+function refresh(){
+ let r=items[sel];$('list').replaceChildren(new Option('共 '+items.length+' 条 · 选择记录',-1),...items.map((v,i)=>new Option((i+1)+'  '+v.name+' · '+v.y+' m',i)));$('list').value=sel
+ document.querySelectorAll('[data-m]').forEach(b=>b.classList.toggle('on',b.dataset.m===mode))
+ $('hint').textContent=({edit:'点击地面查看标高，点建筑查看模型最低点。选择工具开始调整。',pad:'沿边缘逐点点击，至少三点。点首点或按 Enter 闭合。',ramp:'依次点击坡道起点、终点，再设置两端标高和路宽。',base:'点击建筑编号或灰色投影，设置目标地坪。',point:'点击需要校准的位置，再填写目标高度。'})[mode]
+ $('finish').hidden=mode!=='pad';$('finish').disabled=draft.length<3;$('back').hidden=!draft.length;$('cancel').hidden=mode==='edit';$('undo').disabled=!past.length;$('redo').disabled=!future.length;$('form').hidden=!r
+ if(r){
+ for(let k of ['name','y','note','width','end'])$(k).value=r[k]??''
+ $('caption').textContent=(r.type==='ramp'?'起点':'目标')+'高度（m）'
+ $('slope').hidden=r.type!=='ramp';$('assoc').hidden=r.type!=='pad'
+ $('sample').textContent=r.type==='base'?describe(info.find(b=>b?.code===r.buildings[0]))+"。初值参考已画区域或周边地面，请核实。":r.points.map(p=>{let v=sample(p);return v.b?v.b.code:v.h==null?'无读数':v.h.toFixed(2)}).join(' / ')+'　原始取样（m）'
+ if(r.type==='ramp'){let d=dist(...r.points);$('grade').textContent='水平长 '+round(d)+' m　坡度 '+round(100*(r.end-r.y)/d)+'%'}
+ $('links').replaceChildren(...info.slice(1).map(b=>{let btn=document.createElement('button');btn.textContent=b.code;btn.title=describe(b);btn.className=r.buildings.includes(b.code)?'on':'';btn.onclick=()=>{checkpoint();r.buildings=btn.className? r.buildings.filter(c=>c!==b.code):[...r.buildings,b.code];refresh()};return btn}))
+ }
+ persist();draw()
+}
+function describe(b){return b.name+' · 模型最低点 '+round(b.min)+' m'}
+function change(m='edit',i=-1){mode=m;sel=i;draft=[];refresh()}
+function adjacent(b){
+ let values=[]
+ for(let i=0;i<raw.length;i+=4){
+  if(info[raw[i+2]]!==b)continue
+  for(let j of [i-4,i+4,i-5600,i+5600]){
+   let n=raw[j]*256+raw[j+1]
+   if(!raw[j+2]&&n)values.push((n-1)/1000)
+  }
+ }
+ return values.sort((a,b)=>a-b)[Math.floor(values.length/2)]??sample(pos(b)).h
+}
+function create(b){
+ let [a,z]=draft,v=sample(a),y=round((b?target(a)??adjacent(b):v.h)??0)
+ let r={type:mode,name:b?.code||labels[mode]+(items.length+1),points:draft,y,note:'',buildings:b?[b.code]:[]}
+ if(mode==='pad')r.buildings=info.slice(1).filter(b=>inside(pos(b),draft)).map(b=>b.code)
+ if(mode==='ramp')Object.assign(r,{end:round(sample(z).h??y),width:5})
+ checkpoint();items.push(r);change('edit',items.length-1);$('y').focus();$('y').select()
+}
+$('finish').onclick=()=>{if(draft.length>=3)create()}
+$('back').onclick=()=>{draft.pop();refresh()};$('cancel').onclick=()=>change()
+$('list').onchange=e=>change('edit',+e.target.value)
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>change(b.dataset.m))
+$('fit').onclick=()=>fit();$('west').onclick=()=>fit(true);$('preview').onchange=draw
+cv.oncontextmenu=e=>e.preventDefault()
+cv.onwheel=e=>{e.preventDefault();let [x,z]=world(e);scale=Math.max(.5,Math.min(80,scale*Math.exp(-e.deltaY*.0015)));ox=e.offsetX-x*scale;oz=e.offsetY-z*scale;draw()}
+cv.onpointerdown=e=>{
+ cv.setPointerCapture(e.pointerId)
+ let p=world(e),r=items[sel],k=mode==='edit'&&!e.button&&r&&r.type!=='base'?r.points.findIndex(a=>dist(a,p)*scale<9):-1
+ drag={x:e.offsetX,y:e.offsetY,ox,oz,k,button:e.button,moved:false}
+}
+cv.onpointermove=e=>{
+ let p=hover=world(e),v=sample(p),b=building(p),h=target(p)
+ $('read').textContent='X '+p[0]+'　Z '+p[1]+'　'+(b?describe(b):v.h==null?'无读数':'原地面 '+v.h.toFixed(2)+' m')+(h==null?'':'　目标 '+h+' m')
+ if(drag){let dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)<3)return
+ if(drag.k>=0){let r=items[sel];if(r.type==='ramp'&&dist(p,r.points[1-drag.k])<.1)return;if(!drag.moved)checkpoint();r.points[drag.k]=p}
+ else{ox=drag.ox+dx;oz=drag.oz+dy}drag.moved=true;draw()}
+ else if(draft.length)draw()
+}
+cv.onpointercancel=()=>{drag=null;refresh()}
+cv.onpointerup=e=>{
+ let d=drag;drag=null;if(!d||d.button)return
+ if(d.moved){refresh();return}
+ let p=world(e),b=building(p)
+ if(mode==='edit'){
+ let i=items.findLastIndex(r=>r.points.some(q=>dist(q,p)*scale<10)||(r.type==='pad'&&inside(p,r.points))||(b&&r.buildings.includes(b.code)))
+ change('edit',i);if(b)$('hint').textContent=describe(b);return}
+ if(mode==='base'){if(b){draft=[pos(b)];create(b)}return}
+ if(mode==='pad'&&draft.length>=3&&dist(p,draft[0])*scale<9)return create()
+ if(draft.length&&dist(p,draft.at(-1))<.1)return
+ draft.push(p);if(mode==='point'||mode==='ramp'&&draft.length===2)create();else refresh()
+}
+for(let k of ['name','note','width','y','end'])$(k).onchange=e=>{let t=e.target;if(t.type==='number'&&(!Number.isFinite(t.valueAsNumber)||k==='width'&&+t.value<.1)){refresh();return}checkpoint();items[sel][k]=t.type==='number'?+t.value:t.value;refresh()}
+$('del').onclick=()=>{checkpoint();items.splice(sel,1);change()}
+function historyStep(a,b){if(!a.length)return;b.push(JSON.stringify(items));items=JSON.parse(a.pop());change('edit',Math.min(sel,items.length-1))}
+$('undo').onclick=()=>historyStep(past,future);$('redo').onclick=()=>historyStep(future,past)
+onkeydown=e=>{if(e.key==='Escape')change();if(e.key==='Enter'&&mode==='pad')$('finish').click()}
+$('save').onclick=()=>{
+ if(draft.length)return alert('请先完成或取消绘制')
+ let conflicts=info.slice(1).filter(b=>new Set(items.filter(r=>r.buildings.includes(b.code)).map(r=>r.y)).size>1)
+ if(conflicts.length&&!confirm(conflicts.map(b=>b.code).join('、')+' 有多个目标高度，将使用列表最后一次指定的值。继续导出？'))return
+ let data={version:1,sha256,units:'m',axes:'X east, Z south, Y up',items,buildings:info.slice(1).flatMap(b=>{let r=items.findLast(r=>r.buildings.includes(b.code));return r?[{...b,targetY:r.y,record:items.indexOf(r)+1}]:[]})}
+ let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.download='一中地台校准-'+Date.now()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+}
+$('load').onclick=()=>$('file').click()
+$('file').onchange=async e=>{try{let d=JSON.parse(await e.target.files[0].text())
+ if(d.version!==1||d.sha256!==sha256||!d.items.every(r=>Object.hasOwn(labels,r.type)&&typeof r.name==='string'&&typeof r.note==='string'&&Number.isFinite(r.y)&&Array.isArray(r.points)&&r.points.every(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite))&&(r.type==='pad'?r.points.length>=3:r.type==='ramp'?r.points.length===2&&dist(...r.points)>.09&&Number.isFinite(r.end)&&Number.isFinite(r.width)&&r.width>=.1:r.points.length===1)&&Array.isArray(r.buildings)&&r.buildings.every(c=>info.slice(1).some(b=>b.code===c))&&(r.type!=='base'||r.buildings.length===1)))throw Error()
+ checkpoint();items=d.items;change()
+ }catch{alert('文件格式或校园模型版本不匹配')}finally{e.target.value=''}}
+img.onload=()=>{map.width=map.height=1400;ctx.drawImage(img,0,0);let im=ctx.getImageData(0,0,1400,1400);raw=im.data.slice()
+ for(let i=0;i<raw.length;i+=4){let n=raw[i]*256+raw[i+1];im.data.set(raw[i+2]?[75,91,100]:n?color((n-1)/1000):[231,238,235],i)}
+ ctx.putImageData(im,0,0);try{items=JSON.parse(localStorage.getItem(key)||'[]')}catch{}resize();refresh();onresize=resize}
+img.src=terrainData.url
+</script></html>
